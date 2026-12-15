@@ -4,7 +4,7 @@ Record where the vehicle actually was, for the whole flight.
 
     # in its own terminal, while the simulator runs, alongside scanner.py
     python3 report/flight_log.py
-    # file: out/flight_log.csv  (t_s, wall_ms, x, y, z, yaw_deg) - Ctrl-C ends it
+    # file: out/flight_log.csv  (t_s, wall_ms, x, y, z, yaw_deg, sim_s) - Ctrl-C ends it
 
 PASSIVE BY DESIGN. This reads one Gazebo topic and nothing else. It does not
 connect to PX4, does not speak MAVLink, and sends nothing anywhere, so running
@@ -73,7 +73,9 @@ def main() -> int:
         for p in msg.pose:
             if p.name == args.model:
                 state["pose"] = (p.position.x, p.position.y, p.position.z,
-                                 yaw_from_quaternion(p.orientation))
+                                 yaw_from_quaternion(p.orientation),
+                                 msg.header.stamp.sec
+                                 + msg.header.stamp.nsec * 1e-9)
                 return
 
     node = trans.Node()
@@ -95,8 +97,11 @@ def main() -> int:
     print(f"file  : {args.out}")
     print("Ctrl-C to stop\n")
 
+    # sim_s is the simulator's clock. t_s is the wall's, and the two part company
+    # whenever the machine cannot keep up: at a real time factor of 0.43 a speed
+    # worked out from t_s reads less than half of what was flown.
     handle = args.out.open("w", encoding="utf-8")
-    handle.write("t_s,wall_ms,x,y,z,yaw_deg\n")
+    handle.write("t_s,wall_ms,x,y,z,yaw_deg,sim_s\n")
     try:
         while True:
             time.sleep(period)
@@ -106,13 +111,13 @@ def main() -> int:
                 # has not spawned, or GZ_IP is unset and discovery is not
                 # finding the simulator.
                 continue
-            x, y, z, yaw = pose
+            x, y, z, yaw, sim = pose
             now = time.time()
             if t0 is None:
                 t0 = now
             duration = now - t0
             t = duration
-            handle.write(f"{t:.3f},{int(now*1000)},{x:.4f},{y:.4f},{z:.4f},{yaw:.2f}\n")
+            handle.write(f"{t:.3f},{int(now*1000)},{x:.4f},{y:.4f},{z:.4f},{yaw:.2f},{sim:.3f}\n")
             rows += 1
             if rows % 20 == 0:
                 handle.flush()      # so the file is readable during the flight

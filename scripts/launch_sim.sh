@@ -51,8 +51,9 @@ SDF="$PX4/Tools/simulation/gz/models/x500_c27/model.sdf"
 # otherwise. That is a whole day of "it does not reproduce on my machine", and
 # the frame rate is exactly the setting it happened to: 10 Hz reads 409 of 432
 # barcodes and 20 Hz reads 431, with nothing in the repository to say which one
-# is installed.
-if [ -f "$SDF" ]; then
+# is installed. ANY_CAMERA_RATE=1 is how you say you meant it: an exploration
+# flight (explore/fly.py) slows the cameras it does not use.
+if [ -f "$SDF" ] && [ "${ANY_CAMERA_RATE:-0}" != "1" ]; then
     want=$("$PY" - "$HERE/scanner/build_c27_drone.py" <<'PYEOF'
 import re, sys
 src = open(sys.argv[1], encoding="utf-8").read()

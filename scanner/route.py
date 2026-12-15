@@ -24,8 +24,11 @@ import os
 # warehouse is a new layout file and not an edit to this code. An earlier
 # version kept these as constants while claiming in the README that they lived
 # in a config file, which was not true of any of them.
-LAYOUT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                           "layout.json")
+#
+# WAREHOUSE_LAYOUT names another one, which is how a layout the vehicle mapped
+# for itself (explore/) is flown without touching the one written by hand.
+LAYOUT_PATH = os.environ.get("WAREHOUSE_LAYOUT") or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "layout.json")
 with open(LAYOUT_PATH, encoding="utf-8") as _handle:
     LAYOUT = json.load(_handle)
 

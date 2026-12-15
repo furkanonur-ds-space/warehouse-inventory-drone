@@ -73,6 +73,37 @@ print(f"  [{'PASS' if left else 'FAIL'}] RTF 0.42, 8 s on the wall: "
       f"(timeout {ws.SETTLE_TIMEOUT_S:.0f} s)")
 
 print()
+print("  How far the setpoint moves each step, on the vehicle's clock")
+# CRUISE_SPEED is 1 m/s, but the setpoint used to advance speed x 0.1 s per
+# loop on the wall clock. With the simulator below real time that is faster
+# in simulated time: groundtruth on 7 and 8 November 2026 had the vehicle at
+# 2.93 m/s in Harmonic and on Classic, pinned at MPC_XY_VEL_MAX. Ten wall
+# steps of 0.1 s at a real time factor of 0.25 are 0.25 s of simulation.
+clock, moved = 100.0, 0.0
+prev = clock
+for _ in range(10):
+    clock += 0.1 * 0.25
+    moved += ws.CRUISE_SPEED * ws.setpoint_step(prev, clock, 0.1)
+    prev = clock
+ok = abs(moved - 0.25) < 1e-9
+results.append(ok)
+print(f"  [{'PASS' if ok else 'FAIL'}] RTF 0.25, 1 s on the wall: "
+      f"setpoint moved {moved:.3f} m, 0.250 m at 1 m/s of simulated time")
+ok = ws.setpoint_step(0.0, 0.0, 0.1) == 0.1
+results.append(ok)
+print(f"  [{'PASS' if ok else 'FAIL'}] no vehicle clock yet: falls back to the wall step")
+ok = ws.setpoint_step(100.0, 130.0, 0.1) == ws.SETPOINT_STEP_MAX
+results.append(ok)
+print(f"  [{'PASS' if ok else 'FAIL'}] a clock jump is capped at "
+      f"{ws.SETPOINT_STEP_MAX} s, not flown as one leap")
+import inspect  # noqa: E402
+src = inspect.getsource(ws.goto_waypoint)
+ok = "setpoint_step(" in src and "speed * dt)" not in src
+results.append(ok)
+print(f"  [{'PASS' if ok else 'FAIL'}] goto_waypoint advances by setpoint_step, "
+      f"not by the wall step")
+
+print()
 passed = sum(results)
 print(f"  {passed}/{len(results)} passed")
 if passed != len(results):

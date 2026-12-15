@@ -46,7 +46,9 @@ check("down halfway", got[2], -2.0, 1e-9)
 
 print("\n2. the ends behave")
 check("exactly on a sample", s.pose_at(100.0)[0], 0.0, 1e-9)
-check("after the last sample, holds the last", s.pose_at(200.0)[0], 1.0, 1e-9)
+check("just after the last sample, holds the last",
+      s.pose_at(101.0 + s.POSE_AHEAD_S / 2)[0], 1.0, 1e-9)
+check("well after the last sample, refuses", s.pose_at(101.9), None)
 check("before the history starts, refuses", s.pose_at(50.0), None)
 fill([])
 check("empty history refuses", s.pose_at(100.0), None)

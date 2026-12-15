@@ -66,6 +66,7 @@ cv2.setNumThreads(1)
 # Moved to route.py, unchanged. That module is arithmetic over layout.json
 # and nothing else, which is what lets it be ported to C and run on the
 # vehicle while this file keeps the cameras and the autopilot.
+from decode_worker import PLAIN, WECHAT, DecoderProcess, IsolatedDecoder
 from route import (              # noqa: F401  (re-exported for the tests)
     LAYOUT,
     LAYOUT_PATH,
@@ -198,6 +199,32 @@ def settle_elapsed(clock_start, clock_now, wall_elapsed):
     return wall_elapsed
 
 
+# The longest the setpoint may move in one step, in seconds of the vehicle's
+# clock. A stall or a restart of the simulator must not turn into a leap.
+SETPOINT_STEP_MAX = 0.5
+# A leg's timeout is on the vehicle's clock; this is the wall-clock backstop
+# for a simulator that has stopped, generous enough for a real time factor
+# of 0.05 on the longest leg.
+LEG_WALL_CAP_S = 900.0
+
+
+def setpoint_step(clock_prev, clock_now, wall_dt):
+    """
+    Seconds the setpoint should advance this step, on the vehicle's clock.
+
+    The leg is flown at CRUISE_SPEED by moving the setpoint speed x step each
+    loop. That step used to be the wall-clock loop period, so whenever the
+    simulator ran slower than real time the setpoint ran ahead in simulated
+    time and the vehicle flew as fast as PX4 lets it: 2.93 m/s measured from
+    groundtruth in Harmonic and on Classic (7 and 8 November 2026), with
+    CRUISE_SPEED at 1.0. On the vehicle's clock the speed is what it says,
+    whatever the real time factor. Without a clock, the wall step, as before.
+    """
+    if clock_prev > 0.0 and clock_now >= clock_prev:
+        return min(clock_now - clock_prev, SETPOINT_STEP_MAX)
+    return wall_dt
+
+
 def waypoint_settled(alt_err, lateral, speed, yaw_err_deg):
     """Whether the vehicle is where it was sent, and has stopped there."""
     yaw_err = (yaw_err_deg + 180.0) % 360.0 - 180.0
@@ -311,6 +338,11 @@ sim_now = {"s": 0.0}
 # failing run reached 122 s of lag, and at 26 Hz five minutes of history is
 # eight thousand tuples.
 POSE_HISTORY_S = 300.0
+# How far a frame may be ahead of the newest pose and still be placed. At 26 Hz
+# the poses are 39 ms apart. When the event loop stalled for a second the pose
+# stream fell 0.9 s behind and the newest pose was used for frames taken later:
+# labels were filed 2.5 m back along the aisle (cmopso/2, 13 Dec).
+POSE_AHEAD_S = 0.06
 pose_history = []
 
 # How old a frame may be before it is dropped.
@@ -381,7 +413,13 @@ RECORD_VIDEO = os.environ.get("RECORD_VIDEO", "") not in ("", "0")
 # and once without. If the run without them comes back just as good, whatever
 # carried it was not the correction.
 NO_DRIFT_CORRECTION = os.environ.get("NO_DRIFT_CORRECTION", "") not in ("", "0")
+
+# A route made by planner/ instead of build_route(): which pass comes when, and
+# how fast each leg is flown. Unset, nothing about the scan changes.
+ROUTE_PLAN = os.environ.get("ROUTE_PLAN", "")
+
 frames_stale = {"n": 0}
+frames_ahead = {"n": 0}      # newer than any pose; see POSE_AHEAD_S
 
 # What happened to the frames on each lane. The flight totals never said where
 # the losses were, and whether the narrowest aisle is starved or merely
@@ -485,11 +523,16 @@ def pose_at(when):
 
     Linear between the two samples either side, which at 26 Hz are 39 ms and
     about 23 mm of travel apart. None if the history does not reach back that
-    far, which means the frame is older than anything we can place it against.
+    far, which means the frame is older than anything we can place it against,
+    and None if the frame is more than POSE_AHEAD_S newer than the newest pose,
+    which means the pose stream has fallen behind.
     """
     if len(pose_history) < 2 or when < pose_history[0][0]:
         return None
     if when >= pose_history[-1][0]:
+        if when - pose_history[-1][0] > POSE_AHEAD_S:
+            frames_ahead["n"] += 1
+            return None
         return pose_history[-1][1:]
 
     lo, hi = 0, len(pose_history) - 1
@@ -581,10 +624,13 @@ class CameraDecoder:
         # changes with the aisle, so the route sets it on entry to each lane.
         # None means this camera has no face to read on the current lane.
         self.depth = None
-        self.detector = cv2.wechat_qrcode_WeChatQRCode()
+        # In a process of its own, because a fault inside the library used to
+        # take the whole flight with it. See decode_worker.py.
+        self.process = DecoderProcess(name)
+        self.detector = IsolatedDecoder(self.process, WECHAT)
         # The second pass detector, for a code WeChat locates but cannot
         # read. Per camera for the same reason as the first.
-        self.fallback = cv2.QRCodeDetector()
+        self.fallback = IsolatedDecoder(self.process, PLAIN)
         self.frames = 0
         self.dropped = 0
         self.stale = 0
@@ -651,6 +697,7 @@ class CameraDecoder:
 
     def start(self):
         self.stop.clear()
+        self.process.start()
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
 
@@ -660,6 +707,7 @@ class CameraDecoder:
         self.stop.set()
         self.wake.set()
         self.thread.join(timeout=10)
+        self.process.close()
 
 
 HIRES = CameraDecoder("camera_hires_link", CAMERA_HFOV_DEG, 0.0)
@@ -1209,7 +1257,8 @@ def handle_frame(msg, cam):
         # shelf it was taken in front of.
         was = pose_at(taken_at)
         if was is None:
-            # Older than the history reaches. Nothing to place it against.
+            # Older than the history reaches, or newer than the pose stream.
+            # Nothing to place it against.
             cam.stale += 1
             frames_stale["n"] += 1
             return
@@ -1648,7 +1697,8 @@ async def hold_heading(drone, yaw_deg):
         elapsed += 0.1
 
 
-async def goto_waypoint(drone, index, total, x, y, z, yaw_deg):
+async def goto_waypoint(drone, index, total, x, y, z, yaw_deg,
+                        leg_speed=None):
     """
     Fly to a waypoint using a moving setpoint that advances at a constant rate.
 
@@ -1675,24 +1725,34 @@ async def goto_waypoint(drone, index, total, x, y, z, yaw_deg):
                     (target_n, target_e, target_d))
     leg_length = plan["length"]
     is_climb = plan["is_climb"]
-    speed = plan["speed"]
+    speed = plan["speed"] if leg_speed is None else leg_speed
 
     kind = "climb" if is_climb else "cruise"
     print(f"\n[WAYPOINT {index}/{total}] x={x:+.1f} y={y:+.1f} z={z:.2f} "
-          f"heading {yaw_deg:+.0f}  {leg_length:.1f} m  {kind} at {speed} m/s")
+          f"heading {yaw_deg:+.0f}  {leg_length:.1f} m  {kind} at {speed:.2f} m/s")
 
     dt = SETPOINT_DT
     travelled = 0.0
     elapsed = 0.0
-    max_time = plan["max_time"]
+    # The plan's own limit, stretched when the leg is flown at another speed.
+    max_time = plan["max_time"] + max(0.0, leg_length / speed
+                                      - leg_length / plan["speed"])
 
     # Altitude hold measures clean while stationary (3 mm bias, 1 cm spread),
     # so any vertical disturbance must come from the motion itself. Track it
     # per leg to see whether that is what pushes codes out of frame.
     alt_samples = []
 
-    while elapsed < max_time:
-        travelled = min(leg_length, travelled + speed * dt)
+    # The leg's clock: the vehicle's, so the speed and the timeout are both
+    # in simulated time (setpoint_step). The wall still caps the leg, in case
+    # the simulator stops.
+    clock_prev = sim_now["s"]
+    wall_leg_start = time.monotonic()
+    while elapsed < max_time and time.monotonic() - wall_leg_start < LEG_WALL_CAP_S:
+        clock_now = sim_now["s"]
+        step = setpoint_step(clock_prev, clock_now, dt)
+        clock_prev = clock_now
+        travelled = min(leg_length, travelled + speed * step)
         fraction = 1.0 if leg_length == 0 else travelled / leg_length
         cn, ce = corrected(start_n + (target_n - start_n) * fraction,
                            start_e + (target_e - start_e) * fraction)
@@ -1763,7 +1823,7 @@ async def goto_waypoint(drone, index, total, x, y, z, yaw_deg):
             return True
 
         await asyncio.sleep(dt)
-        elapsed += dt
+        elapsed += step
 
     print(f"           timeout, remaining "
           f"{distance_to(target_n, target_e, target_d):.2f} m")
@@ -1903,6 +1963,10 @@ def write_navigation_report(reached, planned, duration_s):
             }
             for (lane, name), row in timing.items()
         },
+        # How many frames each label was read in. The planner's miss model is
+        # fitted to these, and needs them by label to split a face by level.
+        "sightings_by_label": dict(sightings),
+        "route_plan": ROUTE_PLAN or None,
         # How many frames each code was read in, gathered by the shelf face it
         # was filed against. This is the margin, and it is the only figure here
         # that still moves once coverage reaches 432 of 432: a face whose
@@ -1936,6 +2000,8 @@ def write_navigation_report(reached, planned, duration_s):
             "max": round(max(frame_ages), 3) if frame_ages else None,
             "samples": len(frame_ages),
             "dropped_for_age": frames_stale["n"],
+            "loop_stalls": loop_tick["stalls"],
+            "ahead_of_pose": frames_ahead["n"],
             "limit": MAX_FRAME_AGE_S,
         },
         "localization_error_m": {
@@ -1967,8 +2033,58 @@ def write_navigation_report(reached, planned, duration_s):
     print(f"[INFO] Navigation report written to {NAV_REPORT_JSON}")
 
 
+def load_route():
+    """
+    The route to fly and the speed of each leg, None for the usual one.
+
+    A plan file holds one entry per waypoint with the same six numbers
+    build_route() gives and a speed.
+    """
+    if not ROUTE_PLAN:
+        route = build_route()
+        return route, [None] * len(route)
+    with open(ROUTE_PLAN, encoding="utf-8") as handle:
+        legs = json.load(handle)["waypoints"]
+    print(f"[INFO] Route plan: {ROUTE_PLAN}, {len(legs)} waypoints")
+    return ([(p["x"], p["y"], p["z"], p["yaw"], p["hires_depth"],
+              p["rear_depth"]) for p in legs], [p["speed"] for p in legs])
+
+
+# The event loop stalled for over a second in three flights (cmopso 2, 3, 5,
+# 13 Dec), the pose stream fell behind and labels were filed metres back.
+# Nothing in the log said where it was stuck. This says: a thread that, when
+# the loop has not ticked for STALL_S, prints what the main thread is doing.
+STALL_S = 0.5
+loop_tick = {"t": time.monotonic(), "stalls": 0}
+
+
+async def tick_loop():
+    while True:
+        loop_tick["t"] = time.monotonic()
+        await asyncio.sleep(0.05)
+
+
+def watch_loop(main_ident):
+    import sys
+    import traceback
+    reported = 0.0
+    while True:
+        time.sleep(0.1)
+        late = time.monotonic() - loop_tick["t"]
+        if late > STALL_S and loop_tick["t"] != reported:
+            reported = loop_tick["t"]
+            loop_tick["stalls"] += 1
+            frame = sys._current_frames().get(main_ident)
+            where = "".join(traceback.format_stack(frame)[-6:]) if frame else "?"
+            print(f"[STALL] event loop {late:.2f} s late, main thread at:\n"
+                  f"{where}", flush=True)
+
+
 async def run():
-    route = build_route()
+    asyncio.create_task(tick_loop())
+    threading.Thread(target=watch_loop, args=(threading.get_ident(),),
+                     daemon=True).start()
+    route, leg_speeds = load_route()
     print("=" * 68)
     print("  AUTONOMOUS WAREHOUSE INVENTORY SCAN")
     print("  Sensor configuration: C27, hires ahead and tracking behind")
@@ -2115,7 +2231,8 @@ async def run():
         if yaw != last_yaw:
             await hold_heading(drone, yaw)
             last_yaw = yaw
-        if await goto_waypoint(drone, index, len(route), x, y, z, yaw):
+        if await goto_waypoint(drone, index, len(route), x, y, z, yaw,
+                               leg_speeds[index - 1]):
             reached += 1
         # Save as we go. Runs here have been cut short often enough by the
         # simulator running out of memory that keeping everything until the
