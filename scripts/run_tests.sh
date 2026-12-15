@@ -65,6 +65,11 @@ run test_drift_correction.py
 run test_framing.py
 run test_decode_scale.py
 
+# The decoders in a process of their own: same answers as before, and when one
+# crashes the flight goes on and the frame is still read.
+run test_decode_worker.py
+run test_loop_watch.py
+
 # The leg arithmetic that moved to flight.py, against the formulas it was
 # moved out of: how fast a leg is flown, where the setpoint sits at each
 # tick, and how a heading change is swept. vehicle/ is checked against the
@@ -82,6 +87,16 @@ run test_settle.py
 # puts every code on the wrong side of the aisle, and the shelf snap hides it.
 cd "$HERE/report" || exit 1
 run test_barcode_inventory.py
+
+# The route planner: the miss formula against simulated frames, the exact
+# order against trying them all, and that the scanner reads back its plans.
+cd "$HERE/planner" || exit 1
+run test_planner.py
+
+# Exploring without a map: that the racks found are the racks there are, and
+# that the vehicle never leaves floor it has seen.
+cd "$HERE/explore" || exit 1
+run test_explore.py
 
 if [ "$failed" -eq 0 ]; then
     echo "all suites passed"

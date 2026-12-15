@@ -5,3 +5,4 @@ __pycache__/
 *.ulg
 .venv/
 vehicle/build/
+explore/build/
