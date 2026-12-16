@@ -43,10 +43,11 @@ ARRIVED = 0.06
 LIMIT_S = 1500.0
 
 
-def fan(ranges, az, el, yaw, pitch, roll, height):
+def fan(ranges, az, el, yaw, pitch, roll, height, heights=False):
     """
     One TOF message as a flat fan. For each column: its angle in the world,
-    the range, whether that is a hit, and how far the floor is proven clear.
+    the range, whether that is a hit, and how far the floor is proven clear;
+    with heights, also how high above the floor the hit was.
 
     The sensor has rows as well, and one row is not enough: a rack is open
     between its boxes and above its beams. The nearest thing a column touches
@@ -97,6 +98,9 @@ def fan(ranges, az, el, yaw, pitch, roll, height):
     good = np.logical_and.accumulate(passed & (step <= GAP), axis=0)
     proven = np.where(good, out, 0.0).max(0)
     use = hit | clear
+    if heights:
+        return (angle[use], reach[use], hit[use], proven[use],
+                z[row, k][use])
     return angle[use], reach[use], hit[use], proven[use]
 
 
@@ -206,7 +210,8 @@ class GazeboExplorer(Explorer):
                 continue
             x, y, z = self.s.ned_to_gazebo(*pose[:3])
             yaw = math.radians(90 - pose[3])
-            angle, reach, hit, proven = fan(ranges, az, el, yaw, *tilt, z)
+            angle, reach, hit, proven, high = fan(ranges, az, el, yaw, *tilt,
+                                                  z, heights=True)
             if z < HEIGHT - 0.15 or not len(angle):
                 continue
             gx, gy = self.world.to_grid(x + TOF_X * math.cos(yaw),
@@ -237,7 +242,10 @@ class GazeboExplorer(Explorer):
                 self.ahead_rays = (when, round(float(z), 3), tilt,
                                    round(math.degrees(angle[k] - yaw), 1),
                                    round(float(reach[k]), 3), int(front.sum()),
-                                   round(math.degrees(wrap(way - yaw)), 1))
+                                   round(math.degrees(wrap(way - yaw)), 1),
+                                   round(float(high[k]), 3),
+                                   round(float(high[front].min()), 3),
+                                   round(float(high[front].max()), 3))
             self.scans += 1
         self.here()
 
@@ -312,7 +320,8 @@ class GazeboExplorer(Explorer):
         if blocked:
             self.stops += 1
             # time, height, tilt, bearing off the nose, range, rays in front,
-            # way off the nose
+            # way off the nose, height of the nearest hit and the lowest and
+            # highest hit in front
             print(f"[STOP] rays {self.ahead_rays}")
             print(f"[STOP] something {self.ahead:.2f} m ahead at "
                   f"x={self.x + ox:+.2f} y={self.y + oy:+.2f}")
