@@ -62,8 +62,15 @@ def select(x, f, size):
     return x[keep], f[keep]
 
 
-def minimise(evaluate, dims, pop_size, evaluations, seed):
-    """Returns the final population's genes and objectives."""
+def minimise(evaluate, dims, pop_size, evaluations, seed, span=None):
+    """
+    Returns the final population's genes and objectives.
+
+    span: None draws a redrawn gene from its whole range [0, 1], as the
+    warehouse routes were planned. A number draws it within span of the
+    parent's value instead, which is one reading of the paper's divided
+    search space (U and L of Eq. 12 as the bounds of the gene's own cell).
+    """
     rng = np.random.default_rng(seed)
     x = rng.random((pop_size, dims))
     f = evaluate(x)
@@ -77,7 +84,12 @@ def minimise(evaluate, dims, pop_size, evaluations, seed):
             elite = NonDominatedSorting().do(f, only_non_dominated_front=True)
             child = x[rng.choice(elite, count)].copy()
             redraw = key[None] | (rng.random(child.shape) <= S_D)
-            child = np.where(redraw, rng.random(child.shape), child)
+            if span is None:
+                fresh = rng.random(child.shape)
+            else:
+                fresh = np.clip(child + rng.uniform(-span, span, child.shape),
+                                0, 1)
+            child = np.where(redraw, fresh, child)
         else:
             a = x[rng.integers(pop_size, size=count)]
             b = x[rng.integers(pop_size, size=count)]
