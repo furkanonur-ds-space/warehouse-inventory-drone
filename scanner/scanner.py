@@ -2055,7 +2055,10 @@ def load_route():
 # Nothing in the log said where it was stuck. This says: a thread that, when
 # the loop has not ticked for STALL_S, prints what the main thread is doing.
 STALL_S = 0.5
-loop_tick = {"t": time.monotonic(), "stalls": 0}
+# "on" goes off once the scan is over: closing the decoder processes and the
+# interpreter's own shutdown block the loop by design, and were reported as
+# one or two stalls at the end of every flight of 14 Dec.
+loop_tick = {"t": time.monotonic(), "stalls": 0, "on": True}
 
 
 async def tick_loop():
@@ -2070,6 +2073,8 @@ def watch_loop(main_ident):
     reported = 0.0
     while True:
         time.sleep(0.1)
+        if not loop_tick["on"]:
+            return
         late = time.monotonic() - loop_tick["t"]
         if late > STALL_S and loop_tick["t"] != reported:
             reported = loop_tick["t"]
@@ -2239,6 +2244,7 @@ async def run():
         # end has already cost one complete scan.
         save_inventory(reached, len(route))
 
+    loop_tick["on"] = False
     # Let the decoders drain what they are holding before the recorders are
     # closed, since a frame still in a queue has not reached its recorder yet.
     for cam in (HIRES, REAR):

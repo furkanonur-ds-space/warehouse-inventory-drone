@@ -27,16 +27,23 @@ async def main():
     calm = s.loop_tick["stalls"]
     stall_here()
     await asyncio.sleep(0.3)
-    return calm, s.loop_tick["stalls"]
+    stalls = s.loop_tick["stalls"]
+    s.loop_tick["on"] = False          # the scan is over
+    await asyncio.sleep(0.2)
+    stall_here()
+    await asyncio.sleep(0.3)
+    return calm, stalls, s.loop_tick["stalls"]
 
 
 out = io.StringIO()
 with contextlib.redirect_stdout(out):
-    calm, after = asyncio.run(main())
+    calm, after, closed = asyncio.run(main())
 text = out.getvalue()
-ok = calm == 0 and after == 1 and "stall_here" in text
+ok = (calm == 0 and after == 1 and "stall_here" in text
+      and closed == after)
 print("  quiet loop reports nothing      ", "ok" if calm == 0 else "FAILED")
 print("  one stall reported once         ", "ok" if after == 1 else f"FAILED ({after})")
 print("  report names the blocking call  ", "ok" if "stall_here" in text else "FAILED")
+print("  nothing after the scan is over  ", "ok" if closed == after else f"FAILED ({closed})")
 print("all checks passed" if ok else "FAILED")
 sys.exit(0 if ok else 1)
