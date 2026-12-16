@@ -220,16 +220,24 @@ class GazeboExplorer(Explorer):
             c, s = np.cos(angle[hit]), np.sin(angle[hit])
             self.hits.append(np.column_stack([
                 gx + reach[hit] * c, gy + reach[hit] * s, c, s]))
-            side = reach * np.sin(angle - yaw)
+            # The strip the body sweeps lies along the way it is going, not
+            # the way its nose points. The pilot turns 30 deg/s and a run
+            # starts up to 50 deg off the nose, so measured from the nose the
+            # rack beside the 0.50 m aisle fell inside the strip: 18 of the
+            # 19 stops of 16 Dec, all there, at 30-43 deg off the nose and
+            # 0.20 m. Turning on the spot there is no way, and the nose is it.
+            way = self.pilot.yaw_goal if self.pilot.path else yaw
+            side = reach * np.sin(angle - way)
             front = hit & (np.abs(side) < HALF_WIDTH) & (
-                np.cos(angle - yaw) > 0)
+                np.cos(angle - way) > 0)
             self.ahead_before = self.ahead
             self.ahead = reach[front].min() if front.any() else np.inf
             if front.any():
                 k = np.flatnonzero(front)[np.argmin(reach[front])]
                 self.ahead_rays = (when, round(float(z), 3), tilt,
                                    round(math.degrees(angle[k] - yaw), 1),
-                                   round(float(reach[k]), 3), int(front.sum()))
+                                   round(float(reach[k]), 3), int(front.sum()),
+                                   round(math.degrees(wrap(way - yaw)), 1))
             self.scans += 1
         self.here()
 
@@ -303,7 +311,8 @@ class GazeboExplorer(Explorer):
                           round(self.clock() - start, 2)))
         if blocked:
             self.stops += 1
-            # time, height, tilt, bearing off the nose, range, rays in front
+            # time, height, tilt, bearing off the nose, range, rays in front,
+            # way off the nose
             print(f"[STOP] rays {self.ahead_rays}")
             print(f"[STOP] something {self.ahead:.2f} m ahead at "
                   f"x={self.x + ox:+.2f} y={self.y + oy:+.2f}")
