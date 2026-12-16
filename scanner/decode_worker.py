@@ -171,7 +171,15 @@ def serve(handle):
             elif which == ZBAR:
                 if zbar is None:
                     from pyzbar import pyzbar as zbar
-                found = zbar.decode(image, symbols=[zbar.ZBarSymbol.QRCODE])
+                # zbar reads only the first channel of a colour image, which
+                # in BGR is blue: give it grey, as the OpenCV readers see.
+                if image.ndim == 3:
+                    image = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+                try:
+                    found = zbar.decode(image,
+                                        symbols=[zbar.ZBarSymbol.QRCODE])
+                except Exception:  # a pyzbar error must not end the worker
+                    found = []
                 answer = ([s.data.decode("utf-8", "replace") for s in found],
                           [np.array([(p.x, p.y) for p in s.polygon], float)
                            for s in found])
