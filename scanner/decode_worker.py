@@ -29,6 +29,11 @@ import threading
 import numpy as np
 
 WECHAT, PLAIN = 0, 1
+# Other QR readers, for comparing them (QR_READER in scanner.py). Each answers
+# in WeChat's shape, a list of values and a list of corner arrays, so the strip
+# search and the filing behind it stay the same whichever reader finds codes.
+OPENCV, OPENCV_ARUCO, ZBAR = 2, 3, 4
+MULTI = (WECHAT, OPENCV, OPENCV_ARUCO, ZBAR)
 MAX_BYTES = 1280 * 800 * 3 * 4    # the largest frame; the fallback upscales
 _HEADER = struct.Struct("<4i")    # which decoder, height, width, channels
 _SIZE = struct.Struct("<i")
@@ -129,7 +134,7 @@ class IsolatedDecoder:
     def detectAndDecode(self, image):
         answer = self.process.ask(self.which, image)
         if answer is None:
-            return ((), ()) if self.which == WECHAT else ("", None, None)
+            return ((), ()) if self.which in MULTI else ("", None, None)
         return answer
 
 
@@ -142,6 +147,8 @@ def serve(handle):
     ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)
     memory = mmap.mmap(handle, MAX_BYTES, prot=mmap.PROT_READ)
     wechat, plain = cv2.wechat_qrcode_WeChatQRCode(), cv2.QRCodeDetector()
+    multi = {OPENCV: cv2.QRCodeDetector(), OPENCV_ARUCO: cv2.QRCodeDetectorAruco()}
+    zbar = None
     source, sink = sys.stdin.buffer, sys.stdout.buffer
     while True:
         try:
@@ -155,6 +162,19 @@ def serve(handle):
             if which == WECHAT:
                 values, quads = wechat.detectAndDecode(image)
                 answer = (list(values), [np.array(q) for q in quads])
+            elif which in multi:
+                ok, values, quads, _ = multi[which].detectAndDecodeMulti(image)
+                if not ok or quads is None:
+                    answer = ([], [])
+                else:
+                    answer = (list(values), [np.array(q) for q in quads])
+            elif which == ZBAR:
+                if zbar is None:
+                    from pyzbar import pyzbar as zbar
+                found = zbar.decode(image, symbols=[zbar.ZBarSymbol.QRCODE])
+                answer = ([s.data.decode("utf-8", "replace") for s in found],
+                          [np.array([(p.x, p.y) for p in s.polygon], float)
+                           for s in found])
             else:
                 value, quad, _ = plain.detectAndDecode(image)
                 answer = (value, quad, None)

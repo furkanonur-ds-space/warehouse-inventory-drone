@@ -26,6 +26,7 @@ os.environ["PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION"] = "python"
 import asyncio
 import math
 import json
+import sys
 import time
 import cv2
 import numpy as np
@@ -66,7 +67,8 @@ cv2.setNumThreads(1)
 # Moved to route.py, unchanged. That module is arithmetic over layout.json
 # and nothing else, which is what lets it be ported to C and run on the
 # vehicle while this file keeps the cameras and the autopilot.
-from decode_worker import PLAIN, WECHAT, DecoderProcess, IsolatedDecoder
+from decode_worker import (OPENCV, OPENCV_ARUCO, PLAIN, WECHAT, ZBAR,
+                           DecoderProcess, IsolatedDecoder)
 from route import (              # noqa: F401  (re-exported for the tests)
     LAYOUT,
     LAYOUT_PATH,
@@ -404,6 +406,16 @@ REAR_HZ = 8.0
 # every test of why has been synthetic.
 RECORD_VIDEO = os.environ.get("RECORD_VIDEO", "") not in ("", "0")
 
+# Which reader finds and reads the QR codes, for comparing readers on the same
+# flight. wechat is the scan's own and the default; the others are OpenCV's
+# plain and ArUco based detectors and ZBar. Only the first pass changes: the
+# strips, the second pass for a code located but unread, and the filing stay.
+QR_READERS = {"wechat": WECHAT, "opencv": OPENCV,
+              "opencv_aruco": OPENCV_ARUCO, "zbar": ZBAR}
+QR_READER = os.environ.get("QR_READER", "wechat")
+if QR_READER not in QR_READERS:
+    sys.exit(f"QR_READER must be one of {', '.join(QR_READERS)}")
+
 # Whether to ignore the floor markers entirely.
 #
 # For one run only, and it is the run that makes the correction falsifiable.
@@ -627,7 +639,7 @@ class CameraDecoder:
         # In a process of its own, because a fault inside the library used to
         # take the whole flight with it. See decode_worker.py.
         self.process = DecoderProcess(name)
-        self.detector = IsolatedDecoder(self.process, WECHAT)
+        self.detector = IsolatedDecoder(self.process, QR_READERS[QR_READER])
         # The second pass detector, for a code WeChat locates but cannot
         # read. Per camera for the same reason as the first.
         self.fallback = IsolatedDecoder(self.process, PLAIN)
@@ -1902,6 +1914,7 @@ def write_navigation_report(reached, planned, duration_s):
         "configuration": {
             "drift_correction": not NO_DRIFT_CORRECTION,
             "recording": RECORD_VIDEO,
+            "qr_reader": QR_READER,
             "marker_map_loaded": len(marker_map),
             # How many threads OpenCV was allowed inside each of ours. Here
             # because a scan once aborted on a heap corruption and the first
@@ -2097,6 +2110,7 @@ async def run():
     print(f"  Shelf levels   : {len(FLIGHT_Z)}")
     print(f"  Waypoints      : {len(route)}")
     print("  Localization   : visual odometry with EKF2, GPS disabled")
+    print(f"  QR reader      : {QR_READER}")
     print(f"  Recording      : {'on, to out/video' if RECORD_VIDEO else 'off'}"
           f"{'' if RECORD_VIDEO else '  (RECORD_VIDEO=1 to turn it on)'}")
     print("  Drift correction: ArUco floor markers, offset applied to setpoints")
