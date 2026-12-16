@@ -87,21 +87,27 @@ if [ -f "$SDF" ] && grep -q odom_covariance_topic "$SDF"; then
     echo "drift test: start scanner/inject_drift.py or nothing will fly"
 fi
 
-# The spawn point has to match layout.json, which is what the scanner treats
-# as the origin of everything it commands.
-read -r X Y < <("$PY" - "$HERE/scanner/layout.json" <<'PYEOF'
-import json, sys
+# The spawn point has to match the layout the scanner reads, which it treats
+# as the origin of everything it commands: WAREHOUSE_LAYOUT when that is set
+# (scanner/route.py reads the same variable), scanner/layout.json otherwise.
+# spawn_yaw_deg, when the layout has it, turns the vehicle on the pad; repeated
+# flights use it, with a small shift of the spawn point, so that no two are
+# the same flight.
+LAYOUT_FILE="${WAREHOUSE_LAYOUT:-$HERE/scanner/layout.json}"
+read -r X Y YAW < <("$PY" - "$LAYOUT_FILE" <<'PYEOF'
+import json, math, sys
 layout = json.load(open(sys.argv[1], encoding="utf-8"))
-print(layout["spawn_x"], layout["spawn_y"])
+print(layout["spawn_x"], layout["spawn_y"],
+      math.radians(layout.get("spawn_yaw_deg", 0.0)))
 PYEOF
 )
 if [ -z "${X:-}" ]; then
-    echo "could not read the spawn point out of scanner/layout.json"
+    echo "could not read the spawn point out of $LAYOUT_FILE"
     exit 1
 fi
 
 mkdir -p "$LOGDIR"
-export PX4_GZ_MODEL_POSE="$X,$Y,0.30,0,0,0"
+export PX4_GZ_MODEL_POSE="$X,$Y,0.30,0,0,$YAW"
 # PX4 starts the gui when HEADLESS is empty, not when it is zero: the test in
 # px4-rc.gzsim is [ -z "${HEADLESS}" ]. HEADLESS=0 is a non-empty string and
 # leaves the window shut, which reads as this script ignoring the request.
