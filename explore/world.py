@@ -30,6 +30,10 @@ class World:
     origin: tuple                   # world x, y of the grid's corner
     start: tuple                    # world x, y of take-off
     faces: list = field(default_factory=list)
+    # The rack blocks as build() was given them, and the y they run over: what
+    # a three dimensional world (bullet_fly.py) is built from.
+    rows: list = field(default_factory=list)
+    span: tuple = (0.0, 0.0)
 
     def to_grid(self, x, y):
         return x - self.origin[0], y - self.origin[1]
@@ -54,7 +58,7 @@ def build(rows, y_low, y_high, start):
         solid[b:t, a:c] = 1
         for side in sides:
             faces.append((left if side < 0 else right, y_low, y_high, side))
-    return World(solid, (x0, y0), start, faces)
+    return World(solid, (x0, y0), start, faces, list(rows), (y_low, y_high))
 
 
 def random_world(rng):
