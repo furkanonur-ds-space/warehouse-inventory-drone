@@ -67,7 +67,7 @@ cv2.setNumThreads(1)
 # Moved to route.py, unchanged. That module is arithmetic over layout.json
 # and nothing else, which is what lets it be ported to C and run on the
 # vehicle while this file keeps the cameras and the autopilot.
-from decode_worker import (OPENCV, OPENCV_ARUCO, PLAIN, WECHAT, ZBAR,
+from decode_worker import (OPENCV, OPENCV_ARUCO, PLAIN, WECHAT, ZBAR, ZXING,
                            DecoderProcess, IsolatedDecoder)
 from route import (              # noqa: F401  (re-exported for the tests)
     LAYOUT,
@@ -408,10 +408,10 @@ RECORD_VIDEO = os.environ.get("RECORD_VIDEO", "") not in ("", "0")
 
 # Which reader finds and reads the QR codes, for comparing readers on the same
 # flight. wechat is the scan's own and the default; the others are OpenCV's
-# plain and ArUco based detectors and ZBar. Only the first pass changes: the
+# plain and ArUco based detectors, ZBar and ZXing (zxing-cpp). Only the first pass changes: the
 # strips, the second pass for a code located but unread, and the filing stay.
 QR_READERS = {"wechat": WECHAT, "opencv": OPENCV,
-              "opencv_aruco": OPENCV_ARUCO, "zbar": ZBAR}
+              "opencv_aruco": OPENCV_ARUCO, "zbar": ZBAR, "zxing": ZXING}
 QR_READER = os.environ.get("QR_READER", "wechat")
 if QR_READER not in QR_READERS:
     sys.exit(f"QR_READER must be one of {', '.join(QR_READERS)}")

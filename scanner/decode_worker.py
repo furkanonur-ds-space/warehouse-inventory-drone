@@ -32,8 +32,8 @@ WECHAT, PLAIN = 0, 1
 # Other QR readers, for comparing them (QR_READER in scanner.py). Each answers
 # in WeChat's shape, a list of values and a list of corner arrays, so the strip
 # search and the filing behind it stay the same whichever reader finds codes.
-OPENCV, OPENCV_ARUCO, ZBAR = 2, 3, 4
-MULTI = (WECHAT, OPENCV, OPENCV_ARUCO, ZBAR)
+OPENCV, OPENCV_ARUCO, ZBAR, ZXING = 2, 3, 4, 5
+MULTI = (WECHAT, OPENCV, OPENCV_ARUCO, ZBAR, ZXING)
 MAX_BYTES = 1280 * 800 * 3 * 4    # the largest frame; the fallback upscales
 _HEADER = struct.Struct("<4i")    # which decoder, height, width, channels
 _SIZE = struct.Struct("<i")
@@ -148,7 +148,7 @@ def serve(handle):
     memory = mmap.mmap(handle, MAX_BYTES, prot=mmap.PROT_READ)
     wechat, plain = cv2.wechat_qrcode_WeChatQRCode(), cv2.QRCodeDetector()
     multi = {OPENCV: cv2.QRCodeDetector(), OPENCV_ARUCO: cv2.QRCodeDetectorAruco()}
-    zbar = None
+    zbar = zxing = None
     source, sink = sys.stdin.buffer, sys.stdout.buffer
     while True:
         try:
@@ -183,6 +183,21 @@ def serve(handle):
                 answer = ([s.data.decode("utf-8", "replace") for s in found],
                           [np.array([(p.x, p.y) for p in s.polygon], float)
                            for s in found])
+            elif which == ZXING:
+                if zxing is None:
+                    import zxingcpp as zxing
+                try:
+                    found = zxing.read_barcodes(
+                        image, formats=zxing.BarcodeFormat.QRCode)
+                except Exception:  # an error of its own must not end the worker
+                    found = []
+                corners = ("top_left", "top_right", "bottom_right",
+                           "bottom_left")
+                answer = ([f.text for f in found],
+                          [np.array([(getattr(f.position, c).x,
+                                      getattr(f.position, c).y)
+                                     for c in corners], float)
+                           for f in found])
             else:
                 value, quad, _ = plain.detectAndDecode(image)
                 answer = (value, quad, None)
