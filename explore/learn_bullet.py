@@ -16,6 +16,7 @@ import argparse
 import contextlib
 import io
 import json
+import multiprocessing
 import os
 
 import numpy as np
@@ -104,40 +105,70 @@ def run(world, choose, seed, fill):
     return out
 
 
-def test(rules, count):
-    """Every rule in the same warehouses, racks and sensor noise."""
-    cases = []
-    for k in range(count):
-        rng = np.random.default_rng(TEST_SEED + k)
-        cases.append((random_world(rng), TEST_SEED + k,
-                      float(np.random.default_rng(TEST_SEED + k + 1)
-                            .uniform(0.7, 1.0))))
-    cases.append((project_world(), 0, 1.0))
+_CHOOSERS = {}
+
+
+def _chooser(spec):
+    """A rule by name or a policy by path, loaded once in each process."""
+    if spec not in _CHOOSERS:
+        _CHOOSERS[spec] = (RULES[spec] if spec in RULES else
+                           learned(PPO.load(spec, device="cpu")))
+    return _CHOOSERS[spec]
+
+
+def _case(k, count):
+    if k == count:
+        return project_world(), 0, 1.0
+    return (random_world(np.random.default_rng(TEST_SEED + k)), TEST_SEED + k,
+            float(np.random.default_rng(TEST_SEED + k + 1).uniform(0.7, 1.0)))
+
+
+def _one(job):
+    """One rule in one warehouse; what test() tabulates."""
+    torch.set_num_threads(1)
+    spec, k, count = job
+    world, seed, fill = _case(k, count)
+    t, s, st, fell, cl, e = run(world, _chooser(spec), seed, fill)
+    lost = 0
+    if k < count:
+        found = find_faces(e)
+        lost = sum(not any(g["side"] == side and abs(g["x"] - x) < 0.1
+                           for g in found)
+                   for x, _, _, side in world.faces)
+    return float(t), float(s), int(st), bool(fell), float(cl), int(lost)
+
+
+def test(rules, count, workers=1):
+    """
+    Every rule in the same warehouses, racks and sensor noise: count new ones
+    (seeds from TEST_SEED, never trained on) and then the project's. rules
+    maps a name to a rule of explorer.RULES or a policy file.
+    """
+    jobs = [(spec, k, count) for spec in rules.values()
+            for k in range(count + 1)]
+    if workers > 1:
+        with multiprocessing.get_context("spawn").Pool(workers) as pool:
+            done = pool.map(_one, jobs, chunksize=1)
+    else:
+        done = [_one(job) for job in jobs]
     print(f"{'rule':10}{'time':>9}{'faces':>8}{'lost':>6}{'stops':>7}"
           f"{'fell':>7}{'closest':>9}{'near':>6}{'project':>10}", flush=True)
     table = {}
-    for name, choose in rules.items():
-        times, seen, lost, stops, touch, close = [], [], 0, 0, 0, np.inf
-        near = 0
-        for k, (world, seed, fill) in enumerate(cases):
-            t, s, st, to, cl, e = run(world, choose, seed, fill)
-            times.append(t)
-            seen.append(s)
-            stops += st
-            touch += to
-            close = min(close, cl)
-            near += cl < HALF_WIDTH
-            if k < count:
-                found = find_faces(e)
-                lost += sum(not any(g["side"] == side and abs(g["x"] - x) < 0.1
-                                    for g in found)
-                            for x, _, _, side in world.faces)
-        times = np.array(times)
-        table[name] = {"time": times.tolist(), "seen": list(map(float, seen))}
-        print(f"{name:10}{times[:count].mean():7.0f} s{np.mean(seen[:count]):8.3f}"
-              f"{lost:6d}{stops:7d}{touch:7d}{close:9.2f}{near:6d}"
-              f"{times[-1]:8.0f} s",
-              flush=True)
+    for i, name in enumerate(rules):
+        rows = done[i * (count + 1):(i + 1) * (count + 1)]
+        times = np.array([r[0] for r in rows])
+        seen = [r[1] for r in rows]
+        close = min(r[4] for r in rows)
+        table[name] = {"time": times.tolist(), "seen": seen,
+                       "stops": [r[2] for r in rows],
+                       "fell": [r[3] for r in rows],
+                       "closest": [r[4] for r in rows],
+                       "lost": [r[5] for r in rows]}
+        print(f"{name:10}{times[:count].mean():7.0f} s"
+              f"{np.mean(seen[:count]):8.3f}{sum(r[5] for r in rows):6d}"
+              f"{sum(r[2] for r in rows):7d}{sum(r[3] for r in rows):7d}"
+              f"{close:9.2f}{sum(r[4] < HALF_WIDTH for r in rows):6d}"
+              f"{times[-1]:8.0f} s", flush=True)
     return table
 
 
@@ -154,6 +185,8 @@ def main():
                         help="learning rate when carrying on (--init)")
     parser.add_argument("--save", help="write the test table here (json)")
     parser.add_argument("--count", type=int, default=10)
+    parser.add_argument("--workers", type=int, default=1,
+                        help="explorations at once while testing")
     parser.add_argument("--also", nargs="*", default=[],
                         help="more policies to test beside the rules")
     args = parser.parse_args()
@@ -177,13 +210,12 @@ def main():
                     reset_num_timesteps=not args.init)
         model.save(args.policy)
         envs.close()
-    rules = {k: RULES[k] for k in ("nearest", "cheapest")}
+    rules = {k: k for k in ("nearest", "cheapest")}
     for path in [args.policy] + args.also:
         if os.path.exists(path):
             name = os.path.splitext(os.path.basename(path))[0]
-            rules[name.replace("explore_policy_", "")] = learned(
-                PPO.load(path, device="cpu"))
-    table = test(rules, args.count)
+            rules[name.replace("explore_policy_", "")] = os.path.abspath(path)
+    table = test(rules, args.count, args.workers)
     if args.save:
         with open(args.save, "w", encoding="utf-8") as handle:
             json.dump(table, handle)
