@@ -34,7 +34,7 @@ import threading
 from collections import deque
 from datetime import datetime
 from mavsdk import System
-from mavsdk.offboard import PositionNedYaw, OffboardError
+from mavsdk.offboard import PositionNedYaw, OffboardError, VelocityNedYaw
 import gz.transport13 as trans
 from gz.msgs10.image_pb2 import Image
 from gz.msgs10.laserscan_pb2 import LaserScan
@@ -415,6 +415,23 @@ QR_READERS = {"wechat": WECHAT, "opencv": OPENCV,
 QR_READER = os.environ.get("QR_READER", "wechat")
 if QR_READER not in QR_READERS:
     sys.exit(f"QR_READER must be one of {', '.join(QR_READERS)}")
+
+# How a leg between waypoints is commanded, for comparing the ways PX4 can be
+# told to fly it (Report 1, WP4.1). Take-off, turns on the spot and landing
+# stay position setpoints whatever this says.
+#   position    a setpoint that moves along the leg at the leg's speed: every
+#               flight before 17 Dec, and the default.
+#   trajectory  the same setpoint with its velocity as feed forward, so PX4
+#               moves with it instead of waiting for the error to build up.
+#   velocity    velocity alone: the setpoint's velocity plus
+#               FLIGHT_COMMAND_GAIN times the position error, the position
+#               loop closed here at 10 Hz instead of inside PX4.
+FLIGHT_COMMANDS = ("position", "trajectory", "velocity")
+FLIGHT_COMMAND = os.environ.get("FLIGHT_COMMAND", "position")
+if FLIGHT_COMMAND not in FLIGHT_COMMANDS:
+    sys.exit(f"FLIGHT_COMMAND must be one of {', '.join(FLIGHT_COMMANDS)}")
+FLIGHT_COMMAND_GAIN = 1.0          # 1/s
+VELOCITY_LIMIT = (3.5, 1.0)        # m/s across and up or down
 
 # Whether to ignore the floor markers entirely.
 #
@@ -1630,7 +1647,7 @@ SETPOINT_FAILURE_LIMIT = 5
 setpoint_failures = [0]
 
 
-async def send_setpoint(drone, north, east, down, yaw_deg):
+async def send_setpoint(drone, north, east, down, yaw_deg, velocity=None):
     """
     Send one offboard setpoint, surviving a transient send failure.
 
@@ -1643,10 +1660,31 @@ async def send_setpoint(drone, north, east, down, yaw_deg):
 
     Persistent failure means the link is gone and the vehicle cannot be
     commanded at all, so it is raised rather than hidden.
+
+    velocity is where the setpoint is going (north, east, down in m/s); given,
+    FLIGHT_COMMAND decides how the setpoint is sent. Not given, it is a
+    position setpoint, as it always was.
     """
     try:
-        await drone.offboard.set_position_ned(
-            PositionNedYaw(north, east, down, yaw_deg))
+        if velocity is None or FLIGHT_COMMAND == "position":
+            await drone.offboard.set_position_ned(
+                PositionNedYaw(north, east, down, yaw_deg))
+        elif FLIGHT_COMMAND == "trajectory":
+            await drone.offboard.set_position_velocity_ned(
+                PositionNedYaw(north, east, down, yaw_deg),
+                VelocityNedYaw(*velocity, yaw_deg))
+        else:
+            k = FLIGHT_COMMAND_GAIN
+            vn = velocity[0] + k * (north - current_pos["n"])
+            ve = velocity[1] + k * (east - current_pos["e"])
+            vd = velocity[2] + k * (down - current_pos["d"])
+            across = math.hypot(vn, ve)
+            if across > VELOCITY_LIMIT[0]:
+                vn, ve = (vn * VELOCITY_LIMIT[0] / across,
+                          ve * VELOCITY_LIMIT[0] / across)
+            vd = max(-VELOCITY_LIMIT[1], min(VELOCITY_LIMIT[1], vd))
+            await drone.offboard.set_velocity_ned(
+                VelocityNedYaw(vn, ve, vd, yaw_deg))
         setpoint_failures[0] = 0
         return True
     except Exception as error:
@@ -1768,8 +1806,13 @@ async def goto_waypoint(drone, index, total, x, y, z, yaw_deg,
         fraction = 1.0 if leg_length == 0 else travelled / leg_length
         cn, ce = corrected(start_n + (target_n - start_n) * fraction,
                            start_e + (target_e - start_e) * fraction)
+        # Where the setpoint is going: along the leg at its speed, then still.
+        moving = speed / leg_length if 0 < travelled < leg_length else 0.0
         await send_setpoint(drone, cn, ce,
-                            start_d + (target_d - start_d) * fraction, yaw_deg)
+                            start_d + (target_d - start_d) * fraction, yaw_deg,
+                            ((target_n - start_n) * moving,
+                             (target_e - start_e) * moving,
+                             (target_d - start_d) * moving))
         await poll_camera()
 
         alt_samples.append(-current_pos["d"] - z)
@@ -1785,7 +1828,8 @@ async def goto_waypoint(drone, index, total, x, y, z, yaw_deg,
             while (settle < SETTLE_TIMEOUT_S
                    and time.monotonic() - wall_start < SETTLE_WALL_CAP_S):
                 cn, ce = corrected(target_n, target_e)
-                await send_setpoint(drone, cn, ce, target_d, yaw_deg)
+                await send_setpoint(drone, cn, ce, target_d, yaw_deg,
+                                    (0.0, 0.0, 0.0))
                 await poll_camera()
                 # Both axes. Checking only altitude let a change of aisle,
                 # which is a move in x, pass straight through: the vehicle was
@@ -1915,6 +1959,7 @@ def write_navigation_report(reached, planned, duration_s):
             "drift_correction": not NO_DRIFT_CORRECTION,
             "recording": RECORD_VIDEO,
             "qr_reader": QR_READER,
+            "flight_command": FLIGHT_COMMAND,
             "marker_map_loaded": len(marker_map),
             # How many threads OpenCV was allowed inside each of ours. Here
             # because a scan once aborted on a heap corruption and the first
@@ -2111,6 +2156,7 @@ async def run():
     print(f"  Waypoints      : {len(route)}")
     print("  Localization   : visual odometry with EKF2, GPS disabled")
     print(f"  QR reader      : {QR_READER}")
+    print(f"  Flight command : {FLIGHT_COMMAND}")
     print(f"  Recording      : {'on, to out/video' if RECORD_VIDEO else 'off'}"
           f"{'' if RECORD_VIDEO else '  (RECORD_VIDEO=1 to turn it on)'}")
     print("  Drift correction: ArUco floor markers, offset applied to setpoints")
