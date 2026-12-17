@@ -1,7 +1,13 @@
 """
-Four evolutionary algorithms on the same route problem, with the same budget.
+Evolutionary algorithms on the same route problem, with the same budget.
 
     python3 planner/compare.py [--runs 30] [--evals 20000]
+    python3 planner/compare.py --algorithms SMS-EMOA --merge
+
+One of each family: Pareto dominance (NSGA-II), decomposition (MOEA/D), swarm
+(CMOPSO) and indicator based (SMS-EMOA, which keeps the routes that add the
+most hypervolume, the score used here). --merge adds the named algorithms to
+an existing report instead of writing a new one.
 
 Scored by hypervolume: the area of the time / missed-label plane a set of
 routes covers, larger is better. The exact front is known here, because the
@@ -19,6 +25,7 @@ from pymoo.algorithms.moo.cmopso import (CMOPSO,
                                          CrowdingDistanceTournamentSurvival)
 from pymoo.algorithms.moo.moead import MOEAD
 from pymoo.algorithms.moo.nsga2 import NSGA2
+from pymoo.algorithms.moo.sms import SMSEMOA
 from pymoo.core.problem import Problem
 from pymoo.indicators.hv import HV
 from pymoo.optimize import minimize
@@ -127,6 +134,7 @@ def run(name, problem, evaluations, seed):
         "MOEA/D": lambda: MOEAD(get_reference_directions(
             "uniform", 2, n_partitions=POP - 1)),
         "CMOPSO": lambda: SeededCMOPSO(pop_size=POP),
+        "SMS-EMOA": lambda: SMSEMOA(pop_size=POP),
     }[name]()
     result = minimize(problem, algorithm, ("n_eval", evaluations), seed=seed)
     return np.atleast_2d(result.X), np.atleast_2d(result.F)
@@ -144,6 +152,10 @@ def main():
     parser.add_argument("--out", default=os.path.join(
         os.path.dirname(os.path.abspath(__file__)), os.pardir, "out",
         "planner_compare.json"))
+    parser.add_argument("--algorithms", nargs="*", default=[
+        "random", "NSGA-II", "MOEA/D", "CMOPSO", "SMS-EMOA", "MOEA-2DE"])
+    parser.add_argument("--merge", action="store_true",
+                        help="add to the report at --out instead of replacing")
     args = parser.parse_args()
 
     model = CostModel()
@@ -162,9 +174,15 @@ def main():
     report = {"evaluations": args.evals, "runs": args.runs,
               "baseline": [base_time, base_miss], "exact": front.tolist(),
               "algorithms": {}}
+    if args.merge:
+        with open(args.out, encoding="utf-8") as handle:
+            old = json.load(handle)
+        if (old["evaluations"], old["runs"]) != (args.evals, args.runs):
+            raise SystemExit("--merge needs the report's --evals and --runs")
+        report["algorithms"] = old["algorithms"]
     print(f"\n{'':12}{'HV, share of exact':>22}{f'time, misses <= {FEW_MISSES}':>24}"
           f"{'run':>8}")
-    for name in ("random", "NSGA-II", "MOEA/D", "CMOPSO", "MOEA-2DE"):
+    for name in args.algorithms:
         share, times, clock, sets = [], [], [], []
         for seed in range(args.runs):
             start = time.perf_counter()
