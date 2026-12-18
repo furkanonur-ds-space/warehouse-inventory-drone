@@ -32,7 +32,10 @@ CHOICES = 10                      # frontiers offered, the nearest ones
 PER_CHOICE = 9
 GLOBAL = 3
 TEST_SEED = 10_000_000            # training seeds stay below this
-MISSED_FACES = 5.0                # cost of leaving every face unseen
+# Cost of leaving every face unseen. At 5 (150 s) a 0.5 % miss cost 0.75 s,
+# and the 2D policy finished 6 % sooner than cheapest while seeing 0.6 % fewer
+# faces (18 Dec). MISSED_FACES=300 in the environment tests whether that was it.
+MISSED_FACES = float(os.environ.get("MISSED_FACES", 5.0))
 TIME_UNIT = 30.0                  # seconds per unit of reward
 
 
