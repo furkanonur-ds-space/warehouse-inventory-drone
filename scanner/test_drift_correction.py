@@ -189,6 +189,32 @@ def check_not_still(name, motion, err_n=0.50):
     return ok
 
 
+def check_stop(name, err_n, moving_first, stills, want_fixed):
+    """
+    One stop with MARKER_FIXES=3, at the camera's 5 Hz and with nothing reset
+    between sightings: those refused for motion must not cost the stop its fix.
+    """
+    marker = ws.marker_map_for_test["1"]
+    est_n, est_e = marker["y"] + err_n, marker["x"]
+    reset_state(est_n, est_e, 1.8, 0.0)
+    msg = FakeImage(render_marker_frame(1, marker["x"], marker["y"], 1.8, 0.0,
+                                        marker["x"], marker["y"]))
+    ws.MARKER_FIXES = 3
+    ws.stop_fixes.clear()
+    ws.still_since[0] = None
+    for k in range(moving_first + stills):
+        ws.sim_now["s"] = 100 + 0.2 * k
+        if k == moving_first:
+            ws.still_since[0] = ws.sim_now["s"] - ws.MARKER_STILL_S - 0.01
+        ws.on_down_image(msg)
+    ws.MARKER_FIXES = 0
+    left = math.hypot(ws.drift_offset["n"] + err_n, ws.drift_offset["e"])
+    ok = (left < 0.05) if want_fixed else ws.drift_offset["n"] == 0.0
+    print(f"  [{'PASS' if ok else 'FAIL'}] {name}: {left:.3f} m left of "
+          f"{abs(err_n):.2f}")
+    return ok
+
+
 def main():
     # Keep a pristine copy: reset_state rewrites ws.marker_map each time.
     ws.marker_map_for_test = {"1": {"x": -6.0, "y": -8.0},
@@ -218,6 +244,13 @@ def main():
                                    {"speed": 0.3, "tilt_deg": 0.2}))
     results.append(check_not_still("still pitched, 4 deg",
                                    {"speed": 0.01, "tilt_deg": 4.0}))
+
+    results.append(check_stop("a stop, still from the start", 0.30, 0, 3, True))
+    results.append(check_stop("a stop, 8 sightings in motion first",
+                              0.30, 8, 3, True))
+    results.append(check_stop("a stop, two still sightings are not enough",
+                              0.30, 8, 2, False))
+    results.append(check_stop("a stop in motion throughout", 0.30, 12, 0, False))
 
     results.extend(check_drift_model())
 

@@ -174,6 +174,18 @@ SETTLE_TIMEOUT_S = 8.0         # seconds allowed for settling
 MARKER_MAX_SPEED = 0.05        # m/s
 MARKER_MAX_TILT_DEG = 1.0
 
+# MARKER_FIXES=3: hold every waypoint for MARKER_HOLD_S and set the offset to
+# the median of that many still sightings. 0 is the rule before 19 December:
+# one sighting a second, still or not, and half the error closed by each. At
+# 1 % drift that left 63 of 107 stops with a marker in view uncorrected,
+# because a sighting refused for motion used up the second and the stop lasts
+# 1.5 s. The hold is the same length whether or not a marker is seen, and with
+# NO_DRIFT_CORRECTION too, so that a flight without markers spends the same
+# time at its stops.
+MARKER_FIXES = int(os.environ.get("MARKER_FIXES", "0"))
+MARKER_HOLD_S = 4.0            # simulated seconds
+MARKER_STILL_S = 0.3           # still and level for this long before a sighting
+
 # A waypoint counts as reached only when the vehicle is also still and
 # facing the way it was told to. Position alone passed in 0.3 s at the end of
 # the move into the 0.50 m aisle, while the vehicle was still swinging: on
@@ -274,6 +286,8 @@ current_yaw = {"deg": 0.0}
 # Speed and tilt from the same odometry message, so a marker correction can
 # ask whether the vehicle is actually still rather than which phase it is in.
 current_motion = {"speed": 0.0, "tilt_deg": 0.0}
+still_since = [None]       # simulated time since when it has been still and level
+stop_fixes = []            # the still sightings of this stop, MARKER_FIXES only
 origin_pos = None
 is_settled = False
 pending = deque()          # hits waiting to be recorded, each with its own pose
@@ -801,6 +815,39 @@ def load_marker_map():
         marker_map = {}
 
 
+def fix_at_stop(marker_id, error_n, error_e):
+    """
+    Count a still sighting; the median of MARKER_FIXES of them is the offset.
+
+    The offset is set once a stop. The vehicle then moves by the correction,
+    and what it sees on the way is not still.
+    """
+    if (not is_settled or still_since[0] is None
+            or sim_now["s"] - still_since[0] < MARKER_STILL_S
+            or len(stop_fixes) >= MARKER_FIXES):
+        return
+    stop_fixes.append((error_n, error_e))
+    if len(stop_fixes) < MARKER_FIXES:
+        return
+    before = math.hypot(drift_offset["n"], drift_offset["e"])
+    drift_offset["n"] = float(np.median([f[0] for f in stop_fixes]))
+    drift_offset["e"] = float(np.median([f[1] for f in stop_fixes]))
+    after = math.hypot(drift_offset["n"], drift_offset["e"])
+    known = marker_map[str(marker_id)]
+    marker_events.append({
+        "marker_id": marker_id,
+        "marker_world": {"x": known["x"], "y": known["y"]},
+        "error_m": round(after, 3),
+        "offset_before_m": round(before, 3),
+        "offset_after_m": round(after, 3),
+        "timestamp": datetime.now().isoformat(timespec="seconds"),
+    })
+    print(f"           MARKER {marker_id} at "
+          f"({known['x']:+.1f}, {known['y']:+.1f})  "
+          f"drift {after:.3f} m  offset was {before:.3f} m  "
+          f"(median of {len(stop_fixes)})")
+
+
 def on_down_image(msg):
     """
     Look for floor markers and, when one is seen, correct the position offset.
@@ -882,6 +929,10 @@ def on_down_image(msg):
             # anything large is more likely a misdetection or a marker seen at
             # a grazing angle, and applying it would make things worse.
             if error_mag > 2.0:
+                continue
+
+            if MARKER_FIXES:
+                fix_at_stop(int(marker_id), error_n, error_e)
                 continue
 
             now = time.time()
@@ -1342,6 +1393,11 @@ async def track_odometry(drone):
             current_motion["tilt_deg"] = math.degrees(math.acos(max(-1.0, min(
                 1.0, 1 - 2 * (q.x * q.x + q.y * q.y)))))
             sim_now["s"] = when
+            if (current_motion["speed"] >= MARKER_MAX_SPEED
+                    or current_motion["tilt_deg"] >= MARKER_MAX_TILT_DEG):
+                still_since[0] = None
+            elif still_since[0] is None:
+                still_since[0] = when
 
             pose_history.append((when, current_pos["n"], current_pos["e"],
                                  current_pos["d"], yaw))
@@ -1853,17 +1909,27 @@ async def goto_waypoint(drone, index, total, x, y, z, yaw_deg,
             # after braking. We poll the camera during this time because the drone is 
             # flat and hovering, which gives us perfectly accurate ArUco drift readings.
             global is_settled
+            stop_fixes.clear()
             is_settled = True
             elapsed_settle = 0.0
             clock_start = sim_now["s"]
             wall_start = time.monotonic()
-            while (elapsed_settle < 1.5
+            hold = MARKER_HOLD_S if MARKER_FIXES else 1.5
+            while (elapsed_settle < hold
                    and time.monotonic() - wall_start < SETTLE_WALL_CAP_S):
+                if MARKER_FIXES:
+                    # Into the lane again once the offset is known, not along
+                    # the next leg.
+                    cn, ce = corrected(target_n, target_e)
+                    await send_setpoint(drone, cn, ce, target_d, yaw_deg,
+                                        (0.0, 0.0, 0.0))
                 await poll_camera()
                 await asyncio.sleep(dt)
                 elapsed_settle = settle_elapsed(
                     clock_start, sim_now["s"], time.monotonic() - wall_start)
             is_settled = False
+            if MARKER_FIXES and len(stop_fixes) < MARKER_FIXES:
+                print(f"           NO FIX, {len(stop_fixes)} still sightings")
 
             residual = -current_pos["d"] - z
             if alt_samples:
@@ -1957,6 +2023,7 @@ def write_navigation_report(reached, planned, duration_s):
         # asked to do about it.
         "configuration": {
             "drift_correction": not NO_DRIFT_CORRECTION,
+            "marker_fixes": MARKER_FIXES,
             "recording": RECORD_VIDEO,
             "qr_reader": QR_READER,
             "flight_command": FLIGHT_COMMAND,
