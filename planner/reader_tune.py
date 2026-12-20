@@ -103,7 +103,7 @@ def summary(rows, truth, wall, load):
             "once": sum(n == 1 for v, n in count.items() if v in truth),
             "wrong": sorted(set(count) - truth),
             "ms_mean": round(statistics.mean(r["ms"] for r in every_row), 1),
-            "ms_cells": {k: round(statistics.mean(v), 1)
+            "ms_cells": {k: round(statistics.median(v), 1)
                          for k, v in sorted(cells.items())}}
 
 
