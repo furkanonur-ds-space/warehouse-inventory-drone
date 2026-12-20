@@ -67,7 +67,7 @@ cv2.setNumThreads(1)
 # Moved to route.py, unchanged. That module is arithmetic over layout.json
 # and nothing else, which is what lets it be ported to C and run on the
 # vehicle while this file keeps the cameras and the autopilot.
-from decode_worker import (OPENCV, OPENCV_ARUCO, PLAIN, WECHAT, ZBAR, ZXING,
+from decode_worker import (reader_option, OPENCV, OPENCV_ARUCO, PLAIN, WECHAT, ZBAR, ZXING,
                            DecoderProcess, IsolatedDecoder)
 from route import (              # noqa: F401  (re-exported for the tests)
     LAYOUT,
@@ -430,6 +430,34 @@ QR_READER = os.environ.get("QR_READER", "wechat")
 if QR_READER not in QR_READERS:
     sys.exit(f"QR_READER must be one of {', '.join(QR_READERS)}")
 
+# How frames are prepared for the reader. The defaults were measured with
+# WeChat; another reader may want more pixels a module or whole frames, and a
+# comparison is only fair if each is given what suits it. Chosen on recorded
+# frames with planner/reader_tune.py.
+#   QR_MAX_PX   shrink a frame to this many pixels a module, 0 to never shrink
+#   QR_MIN_PX   enlarge a frame to this many, 0 (the default) to never enlarge
+#   QR_STRIPS   number of strips, 0 (the default) to size them by distance
+#   QR_OPTION   a setting of the reader's own, see decode_worker.py
+QR_MAX_PX = float(os.environ.get("QR_MAX_PX", DECODE_TARGET_PX_PER_MODULE))
+QR_MIN_PX = float(os.environ.get("QR_MIN_PX", "0"))
+QR_STRIPS = int(os.environ.get("QR_STRIPS", "0"))
+QR_OPTION = os.environ.get("QR_OPTION", "")
+# Checked here: a bad option would only kill the decoder processes one after
+# another, and the flight would read nothing.
+try:
+    reader_option(QR_READERS[QR_READER], QR_OPTION)
+except ValueError as error:
+    sys.exit(f"QR_OPTION: {error}")
+
+# RECORD_FRAMES=DIR keeps every frame offered to the decoders, without loss
+# and with its distance to the shelf, so that readers can be compared on the
+# same frames afterwards.
+RECORD_FRAMES = os.environ.get("RECORD_FRAMES", "")
+if RECORD_FRAMES and (not os.path.isabs(RECORD_FRAMES)
+                      or (os.path.isdir(RECORD_FRAMES)
+                          and os.listdir(RECORD_FRAMES))):
+    sys.exit("RECORD_FRAMES must be an absolute path to a new or empty folder")
+
 # How a leg between waypoints is commanded, for comparing the ways PX4 can be
 # told to fly it (Report 1, WP4.1). Take-off, turns on the spot and landing
 # stay position setpoints whatever this says.
@@ -720,9 +748,10 @@ class CameraDecoder:
                 # recording above keeps every pixel the camera sent: what is
                 # being economised is decode time, not the evidence.
                 scale = decode_scale(depth, self.hfov_deg, bgr.shape[1])
-                if scale < 1.0:
+                if scale != 1.0:
                     bgr = cv2.resize(bgr, None, fx=scale, fy=scale,
-                                     interpolation=cv2.INTER_AREA)
+                                     interpolation=cv2.INTER_AREA
+                                     if scale < 1.0 else cv2.INTER_CUBIC)
                 started = time.perf_counter()
                 hits = decode_qr(bgr, self)
                 # Recorded against the lane the frame was taken on, which
@@ -1083,8 +1112,36 @@ class Recorder:
         self.thread.join(timeout=20)
 
 
+class FrameRecorder(Recorder):
+    """Writes frames as PNG files named by camera, number and distance."""
+
+    def _run(self):
+        os.makedirs(self.path, exist_ok=True)
+        while not (self.stop.is_set() and not self.queue):
+            item = None
+            with self.lock:
+                if self.queue:
+                    item = self.queue.popleft()
+            if item is None:
+                time.sleep(0.01)
+                continue
+            img, depth, taken_at = item
+            # Under another name until it is whole, so that a run cut short
+            # does not leave half a picture among the rest.
+            part = os.path.join(self.path, f"part.{self.name}.png")
+            if not cv2.imwrite(part, cv2.cvtColor(img, cv2.COLOR_RGB2BGR),
+                               [cv2.IMWRITE_PNG_COMPRESSION, 1]):
+                self.dropped += 1
+                continue
+            os.rename(part, os.path.join(
+                self.path, f"{self.name}_{self.written:05d}_{depth:.4f}_"
+                           f"{taken_at:.3f}.png"))
+            self.written += 1
+
+
 # One per scanning camera, created only when recording is asked for.
 RECORDERS = {}
+FRAME_RECORDERS = {}
 
 
 def strips_for(frame_width, hfov_deg, depth):
@@ -1094,6 +1151,8 @@ def strips_for(frame_width, hfov_deg, depth):
     Closer means a larger code and fewer strips. One strip is the whole frame,
     which is what a single code covering a third of it wants.
     """
+    if QR_STRIPS:
+        return QR_STRIPS
     if not depth or depth <= 0:
         return MAX_DECODE_STRIPS
     label_px = (LABEL_WIDTH_M * frame_width
@@ -1141,7 +1200,9 @@ def decode_scale(depth, hfov_deg, frame_width):
 
     Returns a factor at or below 1.0, and exactly 1.0 whenever the frame
     already has no detail to spare. A camera that does not know its distance
-    gets 1.0, because guessing here loses codes.
+    gets 1.0, because guessing here loses codes. Only QR_MIN_PX, which is for
+    readers that need more pixels than the camera gave, returns more, and
+    never more than 2.0.
     """
     if not CODE_MODULE_SIZE_M or not depth or depth <= 0:
         return 1.0
@@ -1150,9 +1211,11 @@ def decode_scale(depth, hfov_deg, frame_width):
         return 1.0
     modules = CODE_SIZE_M / CODE_MODULE_SIZE_M
     px_per_module = CODE_SIZE_M / view * frame_width / modules
-    if px_per_module <= DECODE_TARGET_PX_PER_MODULE:
+    if px_per_module < QR_MIN_PX:
+        return min(2.0, QR_MIN_PX / px_per_module)
+    if not QR_MAX_PX or px_per_module <= QR_MAX_PX:
         return 1.0
-    return DECODE_TARGET_PX_PER_MODULE / px_per_module
+    return QR_MAX_PX / px_per_module
 
 
 def decode_qr(frame, cam):
@@ -1350,6 +1413,9 @@ def handle_frame(msg, cam):
         # Everything expensive happens on this camera's own thread from here.
         # The array is a view onto the message's own bytes and keeps them
         # alive, so the handover copies nothing.
+        keeper = FRAME_RECORDERS.get(cam.name)
+        if keeper is not None:
+            keeper.offer((img.copy(), depth, taken_at))
         cam.offer((img, pose, depth, row))
     except Exception:
         pass
@@ -2026,6 +2092,8 @@ def write_navigation_report(reached, planned, duration_s):
             "marker_fixes": MARKER_FIXES,
             "recording": RECORD_VIDEO,
             "qr_reader": QR_READER,
+            "qr_settings": {"max_px": QR_MAX_PX, "min_px": QR_MIN_PX,
+                            "strips": QR_STRIPS, "option": QR_OPTION},
             "flight_command": FLIGHT_COMMAND,
             "marker_map_loaded": len(marker_map),
             # How many threads OpenCV was allowed inside each of ours. Here
@@ -2346,6 +2414,13 @@ async def run():
             RECORDERS[cam.name].start()
             print(f"[INFO] recording {cam.name} to {path}")
 
+    if RECORD_FRAMES:
+        for cam in (HIRES, REAR):
+            FRAME_RECORDERS[cam.name] = FrameRecorder(
+                cam.name, RECORD_FRAMES, 0, queue_depth=64)
+            FRAME_RECORDERS[cam.name].start()
+        print(f"[INFO] keeping every frame in {RECORD_FRAMES}")
+
     print("\n[INFO] Starting scan")
     mission_start = time.time()
     reached = 0
@@ -2378,6 +2453,14 @@ async def run():
         cam.finish()
         print(f"[INFO] {cam.name}: {cam.frames} frames decoded, "
               f"{cam.dropped} dropped with the queue full, {cam.stale} too old")
+
+    keepers = list(FRAME_RECORDERS.values())
+    FRAME_RECORDERS.clear()
+    for keeper in keepers:
+        keeper.finish()
+        print(f"[INFO] {keeper.name}: {keeper.written} frames kept, "
+              f"{keeper.dropped} lost"
+              + (", WRITER STILL BUSY" if keeper.thread.is_alive() else ""))
 
     for recorder in RECORDERS.values():
         recorder.finish()

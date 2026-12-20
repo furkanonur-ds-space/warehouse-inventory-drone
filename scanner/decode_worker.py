@@ -49,6 +49,32 @@ def _read(stream, count):
     return data
 
 
+OPTION_NAMES = {WECHAT: "factor", OPENCV: "eps", OPENCV_ARUCO: "pyramid",
+                ZXING: "binarizer"}
+
+
+def reader_option(which, text):
+    """
+    One setting of a reader's own, from QR_OPTION, as (name, value).
+
+    wechat        factor=F       size the frame is searched at, 0 to 1
+    opencv        eps=E          tolerance of the finder pattern search
+    opencv_aruco  pyramid=N      smallest module in the search pyramid, px
+    zxing         binarizer=B    LocalAverage (its default), GlobalHistogram
+                                 or FixedThreshold
+    """
+    if not text:
+        return "", None
+    key, _, value = text.partition("=")
+    if key != OPTION_NAMES.get(which):
+        raise ValueError(f"{key} is not a setting of this reader")
+    if key == "binarizer":
+        if value not in ("LocalAverage", "GlobalHistogram", "FixedThreshold"):
+            raise ValueError(f"no binarizer {value}")
+        return key, value
+    return key, float(value)
+
+
 class DecoderProcess:
     """One child, with both decoders in it. Used by one camera's thread."""
 
@@ -148,6 +174,20 @@ def serve(handle):
     memory = mmap.mmap(handle, MAX_BYTES, prot=mmap.PROT_READ)
     wechat, plain = cv2.wechat_qrcode_WeChatQRCode(), cv2.QRCodeDetector()
     multi = {OPENCV: cv2.QRCodeDetector(), OPENCV_ARUCO: cv2.QRCodeDetectorAruco()}
+    # The reader was checked against its option in scanner.py.
+    text = os.environ.get("QR_OPTION", "")
+    key, setting = next((reader_option(w, text) for w in MULTI
+                         if OPTION_NAMES.get(w) == text.partition("=")[0]),
+                        ("", None))
+    if key == "factor":
+        wechat.setScaleFactor(setting)
+    elif key == "pyramid":
+        params = cv2.QRCodeDetectorAruco.Params()
+        params.minModuleSizeInPyramid = setting
+        multi[OPENCV_ARUCO] = cv2.QRCodeDetectorAruco(params)
+    elif key == "eps":
+        multi[OPENCV].setEpsX(setting)
+        multi[OPENCV].setEpsY(setting)
     zbar = zxing = None
     source, sink = sys.stdin.buffer, sys.stdout.buffer
     while True:
@@ -186,9 +226,11 @@ def serve(handle):
             elif which == ZXING:
                 if zxing is None:
                     import zxingcpp as zxing
+                    extra = ({"binarizer": getattr(zxing.Binarizer, setting)}
+                             if key == "binarizer" else {})
                 try:
                     found = zxing.read_barcodes(
-                        image, formats=zxing.BarcodeFormat.QRCode)
+                        image, formats=zxing.BarcodeFormat.QRCode, **extra)
                 except Exception:  # an error of its own must not end the worker
                     found = []
                 corners = ("top_left", "top_right", "bottom_right",
